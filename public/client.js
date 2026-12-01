@@ -9,6 +9,7 @@ const arenaSection = document.getElementById('arenaSection');
 const nicknameInput = document.getElementById('nicknameInput');
 const loginBtn = document.getElementById('loginBtn');
 const displayNickname = document.getElementById('displayNickname');
+const profileStatsText = document.getElementById('profileStatsText');
 const skinSelect = document.getElementById('skinSelect');
 
 const mapModeSelect = document.getElementById('mapModeSelect');
@@ -16,9 +17,16 @@ const customMapSelectors = document.getElementById('customMapSelectors');
 const map1Select = document.getElementById('map1Select');
 const map2Select = document.getElementById('map2Select');
 
+const resultOverlay = document.getElementById('resultOverlay');
+const overlayTitle = document.getElementById('overlayTitle');
+const overlaySub = document.getElementById('overlaySub');
+const overlayUnlock = document.getElementById('overlayUnlock');
+const backToRoomBtn = document.getElementById('backToRoomBtn');
+
 const canvas = document.getElementById('gameCanvas');
 const ctx = canvas.getContext('2d');
 
+let myProfile = null;
 let gameState = {
     active: false,
     players: {},
@@ -35,6 +43,35 @@ function showToast(msg) {
     toast.textContent = msg;
 }
 
+function formatSeconds(sec) {
+    const m = Math.floor(sec / 60).toString().padStart(2, '0');
+    const s = (sec % 60).toString().padStart(2, '0');
+    return `${m}:${s}`;
+}
+
+function applyProfileToUI(profile) {
+    myProfile = profile;
+    displayNickname.textContent = profile.nickname;
+
+    const totalMinutes = Math.floor((profile.totalPlaySeconds || 0) / 60);
+    const maxWinsSameEnemy = Math.max(0, ...Object.values(profile.winsAgainst || {}));
+    profileStatsText.textContent = `Rekor Tertinggi vs 1 Musuh: ${maxWinsSameEnemy}/3 BO3 • Total Main: ${totalMinutes}/180 menit`;
+
+    const rareOpt = skinSelect.querySelector('option[value="rare"]');
+    const epicOpt = skinSelect.querySelector('option[value="epic"]');
+
+    if (profile.unlockedSkins.includes('rare')) {
+        rareOpt.disabled = false;
+        rareOpt.textContent = 'Skin Rare (Armored Camo - Terbuka!)';
+    }
+    if (profile.unlockedSkins.includes('epic')) {
+        epicOpt.disabled = false;
+        epicOpt.textContent = 'Skin Epic (Cyber Plasma - Terbuka!)';
+    }
+
+    skinSelect.value = profile.selectedSkin || 'basic';
+}
+
 loginBtn.addEventListener('click', () => socket.emit('login', nicknameInput.value));
 nicknameInput.addEventListener('keypress', (e) => {
     if (e.key === 'Enter') socket.emit('login', nicknameInput.value);
@@ -42,7 +79,7 @@ nicknameInput.addEventListener('keypress', (e) => {
 
 socket.on('loginSuccess', ({ profile, regularMaps }) => {
     showToast('');
-    displayNickname.textContent = profile.nickname;
+    applyProfileToUI(profile);
     loginSection.classList.add('hidden');
     lobbySection.classList.remove('hidden');
 
@@ -79,10 +116,14 @@ document.getElementById('joinRoomBtn').addEventListener('click', () => {
 document.getElementById('switchBlueBtn').addEventListener('click', () => socket.emit('switchTeam', 'BLUE'));
 document.getElementById('switchRedBtn').addEventListener('click', () => socket.emit('switchTeam', 'RED'));
 document.getElementById('readyBtn').addEventListener('click', () => socket.emit('toggleReady'));
+backToRoomBtn.addEventListener('click', () => socket.emit('backToRoom'));
 
 socket.on('roomUpdated', (room) => {
     showToast('');
+    gameState.active = false;
     lobbySection.classList.add('hidden');
+    arenaSection.classList.add('hidden');
+    resultOverlay.classList.add('hidden');
     roomSection.classList.remove('hidden');
 
     document.getElementById('roomCodeDisplay').textContent = room.code;
@@ -102,17 +143,18 @@ socket.on('roomUpdated', (room) => {
         const status = p.ready ? '✅ SIAP' : '⏳ Belum Siap';
         playersList.innerHTML += `
             <div style="padding:8px; border-bottom:1px solid #334155;">
-                ${badge} <strong>${p.nickname}</strong> (Skin: ${p.skin}) — ${status}
+                ${badge} <strong>${p.nickname}</strong> (Skin: ${p.skin.toUpperCase()}) — ${status}
             </div>
         `;
     });
 });
 
-// Mulai Pertandingan di Kanvas Arena
-socket.on('gameStarted', ({ players, game, currentRound }) => {
+socket.on('gameStarted', ({ players, game, currentRound, scores }) => {
     showToast('');
     roomSection.classList.add('hidden');
     arenaSection.classList.remove('hidden');
+    resultOverlay.classList.add('hidden');
+    backToRoomBtn.classList.add('hidden');
 
     gameState.active = true;
     gameState.players = players;
@@ -122,8 +164,61 @@ socket.on('gameStarted', ({ players, game, currentRound }) => {
 
     document.getElementById('hudMapName').textContent = game.mapName;
     document.getElementById('hudRound').textContent = currentRound;
+    document.getElementById('hudBlueScore').textContent = scores.BLUE;
+    document.getElementById('hudRedScore').textContent = scores.RED;
+    document.getElementById('hudTimer').textContent = formatSeconds(game.timeLeft || 600);
     updateHud();
     requestAnimationFrame(gameLoop);
+});
+
+socket.on('timerTick', ({ timeLeft }) => {
+    document.getElementById('hudTimer').textContent = formatSeconds(timeLeft);
+});
+
+socket.on('roundEnded', ({ roundNumber, winnerTeam, winnerName, scores, reasonText, nextMap }) => {
+    gameState.active = false;
+    document.getElementById('hudBlueScore').textContent = scores.BLUE;
+    document.getElementById('hudRedScore').textContent = scores.RED;
+
+    const teamLabel = winnerTeam === 'BLUE' ? 'TIM BIRU' : 'TIM MERAH';
+    overlayTitle.textContent = `RONDE ${roundNumber} DIMENANGKAN ${teamLabel}!`;
+    overlaySub.innerHTML = `
+        <strong>${winnerName}</strong> memenangkan ronde ini.<br>
+        <em>Alasan: ${reasonText}</em><br><br>
+        Skor Sementara BO3: <strong>Biru ${scores.BLUE} - ${scores.RED} Merah</strong><br>
+        Bersiap ke Ronde ${roundNumber + 1} (<strong>${nextMap}</strong>) dalam 4 detik...
+    `;
+    overlayUnlock.textContent = '';
+    backToRoomBtn.classList.add('hidden');
+    resultOverlay.classList.remove('hidden');
+});
+
+socket.on('matchEnded', ({ championTeam, championName, scores, reasonText, unlockNotices, profiles }) => {
+    gameState.active = false;
+    document.getElementById('hudBlueScore').textContent = scores.BLUE;
+    document.getElementById('hudRedScore').textContent = scores.RED;
+
+    if (profiles && profiles[socket.id]) {
+        applyProfileToUI(profiles[socket.id]);
+    }
+
+    const titleText = championTeam === 'DRAW'
+        ? 'PERTANDINGAN BERAKHIR SERI!'
+        : `JUARA PERTANDINGAN BO3: ${championName.toUpperCase()}!`;
+
+    overlayTitle.textContent = titleText;
+    overlaySub.innerHTML = `
+        Skor Akhir BO3: <strong>Tim Biru ${scores.BLUE} - ${scores.RED} Tim Merah</strong><br>
+        <em>Penentu Ronde Terakhir: ${reasonText}</em>
+    `;
+
+    const myUnlocks = unlockNotices?.[socket.id] || [];
+    overlayUnlock.textContent = myUnlocks.length > 0
+        ? `🎉 SELAMAT! Skin Baru Terbuka: ${myUnlocks.join(', ')}`
+        : '';
+
+    backToRoomBtn.classList.remove('hidden');
+    resultOverlay.classList.remove('hidden');
 });
 
 socket.on('enemyMoved', ({ id, x, y, angle, turretAngle }) => {
@@ -154,7 +249,6 @@ socket.on('playerHit', ({ targetId, newHp, bulletId }) => {
 
 socket.on('errorMsg', (msg) => showToast(`⚠️ ${msg}`));
 
-// Input Keyboard WASD
 window.addEventListener('keydown', (e) => {
     gameState.keys[e.key.toLowerCase()] = true;
 });
@@ -162,7 +256,6 @@ window.addEventListener('keyup', (e) => {
     gameState.keys[e.key.toLowerCase()] = false;
 });
 
-// Input Mouse / Touchpad di Kanvas
 canvas.addEventListener('mousemove', (e) => {
     const rect = canvas.getBoundingClientRect();
     gameState.mouseX = e.clientX - rect.left;
@@ -170,7 +263,7 @@ canvas.addEventListener('mousemove', (e) => {
 });
 
 canvas.addEventListener('mousedown', (e) => {
-    if (e.button !== 0 || !gameState.active) return; // Hanya klik kiri
+    if (e.button !== 0 || !gameState.active) return;
     const me = gameState.players[socket.id];
     if (!me || me.hp <= 0) return;
 
@@ -179,7 +272,7 @@ canvas.addEventListener('mousedown', (e) => {
         showToast('⚠️ Amunisi habis (0/30)!');
         return;
     }
-    if (now - me.lastShotAt < 3000) return; // Cooldown 3 detik
+    if (now - me.lastShotAt < 3000) return;
 
     const aimAngle = Math.atan2(gameState.mouseY - me.y, gameState.mouseX - me.x);
     socket.emit('playerShoot', { x: me.x, y: me.y, angle: aimAngle });
@@ -228,37 +321,86 @@ function updateReloadBar() {
     }
 }
 
+// Render 4 Jenis Skin Visual (Murni Kosmetik)
 function drawTank(p) {
+    const isBlue = p.team === 'BLUE';
+    const skin = p.skin || 'basic';
+
     ctx.save();
     ctx.translate(p.x, p.y);
 
-    // Nama & HP kecil di atas tank
+    // Label Nickname & HP di atas tank
     ctx.fillStyle = gameState.mapConfig.accent;
     ctx.font = 'bold 12px Segoe UI';
     ctx.textAlign = 'center';
-    ctx.fillText(`${p.nickname} (${p.hp})`, 0, -28);
+    ctx.fillText(`${p.nickname} (${p.hp})`, 0, -29);
 
     // Badan Tank (berputar sesuai arah gerak WASD)
     ctx.save();
     ctx.rotate(p.angle || 0);
-    ctx.fillStyle = p.team === 'BLUE' ? '#2563eb' : '#dc2626';
-    ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 2;
-    ctx.fillRect(-18, -15, 36, 30);
-    ctx.strokeRect(-18, -15, 36, 30);
-    // Roda/Trek Tank
+
+    if (skin === 'none') {
+        // Tanpa Skin: Tank Klasik Retro (lebih ramping & polos)
+        ctx.fillStyle = isBlue ? '#1d4ed8' : '#b91c1c';
+        ctx.fillRect(-16, -13, 32, 26);
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(-16, -13, 32, 26);
+    } else if (skin === 'rare') {
+        // Skin Rare: Armored Heavy dengan garis trim emas & pelat baja
+        ctx.fillStyle = isBlue ? '#1e3a8a' : '#7f1d1d';
+        ctx.fillRect(-19, -16, 38, 32);
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(-19, -16, 38, 32);
+        ctx.fillStyle = '#facc15';
+        ctx.fillRect(-10, -16, 6, 32);
+        ctx.fillRect(6, -16, 6, 32);
+    } else if (skin === 'epic') {
+        // Skin Epic: Cyber Plasma dengan aura neon cyan/magenta
+        ctx.shadowColor = isBlue ? '#38bdf8' : '#f43f5e';
+        ctx.shadowBlur = 12;
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(-19, -16, 38, 32);
+        ctx.strokeStyle = isBlue ? '#38bdf8' : '#fb7185';
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(-19, -16, 38, 32);
+        ctx.fillStyle = isBlue ? '#0284c7' : '#e11d48';
+        ctx.fillRect(-12, -9, 24, 18);
+    } else {
+        // Skin Basic: Era Modern standar
+        ctx.fillStyle = isBlue ? '#2563eb' : '#dc2626';
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 2;
+        ctx.fillRect(-18, -15, 36, 30);
+        ctx.strokeRect(-18, -15, 36, 30);
+    }
+
+    // Roda / Trek Tank
+    ctx.shadowBlur = 0;
     ctx.fillStyle = '#1e293b';
     ctx.fillRect(-20, -18, 40, 5);
     ctx.fillRect(-20, 13, 40, 5);
     ctx.restore();
 
-    // Meriam Tank (berputar mengikuti kursor mouse/touchpad)
+    // Meriam Tank (berputar mengikuti kursor)
     ctx.rotate(p.turretAngle || 0);
-    ctx.fillStyle = p.team === 'BLUE' ? '#60a5fa' : '#f87171';
-    ctx.fillRect(0, -4, 26, 8);
+    if (skin === 'epic') {
+        ctx.fillStyle = isBlue ? '#38bdf8' : '#fb7185';
+        ctx.fillRect(0, -5, 28, 10);
+    } else if (skin === 'rare') {
+        ctx.fillStyle = '#facc15';
+        ctx.fillRect(0, -4.5, 27, 9);
+    } else {
+        ctx.fillStyle = isBlue ? '#60a5fa' : '#f87171';
+        ctx.fillRect(0, -4, 26, 8);
+    }
+
     ctx.beginPath();
     ctx.arc(0, 0, 10, 0, Math.PI * 2);
     ctx.fill();
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2;
     ctx.stroke();
 
     ctx.restore();
@@ -302,7 +444,6 @@ function gameLoop() {
         }
     }
 
-    // Update posisi visual peluru
     for (let i = gameState.bullets.length - 1; i >= 0; i--) {
         const b = gameState.bullets[i];
         b.x += b.vx;
@@ -315,12 +456,10 @@ function gameLoop() {
         }
     }
 
-    // Render Latar Map
     const cfg = gameState.mapConfig;
     ctx.fillStyle = cfg.bg;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    // Garis Grid Arena
     ctx.strokeStyle = cfg.grid;
     ctx.lineWidth = 1;
     for (let gx = 0; gx < canvas.width; gx += 45) {
@@ -330,7 +469,6 @@ function gameLoop() {
         ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(canvas.width, gy); ctx.stroke();
     }
 
-    // Render Tembok Rintangan Map
     ctx.fillStyle = cfg.wall;
     cfg.obstacles.forEach((obs) => {
         ctx.fillRect(obs.x, obs.y, obs.w, obs.h);
@@ -339,7 +477,6 @@ function gameLoop() {
         ctx.strokeRect(obs.x, obs.y, obs.w, obs.h);
     });
 
-    // Render Peluru
     gameState.bullets.forEach((b) => {
         ctx.beginPath();
         ctx.arc(b.x, b.y, 5, 0, Math.PI * 2);
@@ -349,7 +486,6 @@ function gameLoop() {
         ctx.stroke();
     });
 
-    // Render Semua Tank
     Object.values(gameState.players).forEach((p) => {
         if (p.hp > 0) drawTank(p);
     });
