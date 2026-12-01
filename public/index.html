@@ -21,6 +21,7 @@
             border-radius: 12px;
             padding: 22px;
             box-shadow: 0 12px 30px rgba(0,0,0,0.6);
+            position: relative;
         }
         h1 { margin: 0 0 10px 0; text-align: center; color: #38bdf8; letter-spacing: 1px; }
         .hidden { display: none !important; }
@@ -72,7 +73,6 @@
             min-height: 22px;
             margin-bottom: 10px;
         }
-        /* HUD & Canvas Arena */
         .hud-bar {
             display: flex;
             justify-content: space-between;
@@ -80,19 +80,27 @@
             background: #0f172a;
             border: 1px solid #334155;
             border-radius: 8px;
-            padding: 10px 16px;
+            padding: 10px 14px;
             margin-bottom: 10px;
-            font-size: 14px;
+            font-size: 13px;
+            gap: 8px;
+        }
+        .score-pill {
+            background: #1e293b;
+            border: 1px solid #475569;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-weight: bold;
         }
         .reload-track {
-            width: 120px;
+            width: 90px;
             height: 10px;
             background: #334155;
             border-radius: 5px;
             overflow: hidden;
             display: inline-block;
             vertical-align: middle;
-            margin-left: 6px;
+            margin-left: 4px;
         }
         .reload-fill {
             height: 100%;
@@ -100,12 +108,42 @@
             background: #22c55e;
             transition: width 0.05s linear;
         }
+        .arena-wrapper {
+            position: relative;
+            width: 900px;
+            margin: 0 auto;
+        }
         canvas {
             display: block;
-            margin: 0 auto;
             border: 3px solid #475569;
             border-radius: 8px;
             cursor: crosshair;
+        }
+        .overlay-box {
+            position: absolute;
+            inset: 0;
+            background: rgba(9, 13, 22, 0.88);
+            border-radius: 8px;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            text-align: center;
+            padding: 24px;
+            z-index: 10;
+        }
+        .overlay-title {
+            font-size: 32px;
+            font-weight: bold;
+            color: #facc15;
+            margin-bottom: 10px;
+        }
+        .overlay-sub {
+            font-size: 16px;
+            color: #e2e8f0;
+            margin-bottom: 14px;
+            max-width: 620px;
+            line-height: 1.5;
         }
     </style>
 </head>
@@ -126,12 +164,12 @@
         <div class="card row" style="align-items: center;">
             <div class="col">
                 <div>Pemain: <strong id="displayNickname" style="color:#38bdf8;"></strong></div>
-                <small style="color:#94a3b8;">Skin murni visual periode tank (tanpa bonus atribut).</small>
+                <div id="profileStatsText" style="font-size:12px; color:#94a3b8; margin-top:4px;"></div>
             </div>
             <div class="col">
-                <label>Pilih Skin Tank:</label>
+                <label>Pilih Skin Tank (Kosmetik Murni Tanpa Bonus Stat):</label>
                 <select id="skinSelect">
-                    <option value="none">Tanpa Skin (Tank Zaman Dulu)</option>
+                    <option value="none">Tanpa Skin (Tank Klasik / Zaman Dulu)</option>
                     <option value="basic">Skin Basic (Era Modern - Terbuka)</option>
                     <option value="rare" disabled>Skin Rare (Terkunci: Kalahkan musuh sama 3x BO3)</option>
                     <option value="epic" disabled>Skin Epic (Terkunci: Main total 3 jam)</option>
@@ -209,22 +247,43 @@
         <div class="hud-bar">
             <div>
                 <strong id="hudMapName" style="color:#facc15;">Map</strong> |
-                <span>Ronde <strong id="hudRound">1</strong> (BO3)</span>
+                <span>Ronde <strong id="hudRound">1</strong>/3</span>
+            </div>
+            <div class="score-pill">
+                <span style="color:#60a5fa;">BIRU <strong id="hudBlueScore">0</strong></span>
+                &nbsp;-&nbsp;
+                <span style="color:#f87171;"><strong id="hudRedScore">0</strong> MERAH</span>
             </div>
             <div>
-                <span>HP Kamu: <strong id="hudMyHp" style="color:#4ade80;">100</strong></span> |
-                <span>HP Lawan: <strong id="hudEnemyHp" style="color:#f87171;">100</strong></span>
+                <span>Waktu: <strong id="hudTimer" style="color:#facc15;">10:00</strong></span>
             </div>
             <div>
-                <span>Amunisi: <strong id="hudAmmo" style="color:#38bdf8;">30</strong>/30</span> |
+                <span>HP: <strong id="hudMyHp" style="color:#4ade80;">100</strong> vs <strong id="hudEnemyHp" style="color:#f87171;">100</strong></span>
+            </div>
+            <div>
+                <span>Peluru: <strong id="hudAmmo" style="color:#38bdf8;">30</strong>/30</span> |
                 <span>Reload: <strong id="hudReloadText">SIAP</strong>
                     <span class="reload-track"><span id="hudReloadBar" class="reload-fill"></span></span>
                 </span>
             </div>
         </div>
-        <canvas id="gameCanvas" width="900" height="540"></canvas>
+
+        <div class="arena-wrapper">
+            <canvas id="gameCanvas" width="900" height="540"></canvas>
+
+            <!-- OVERLAY HASIL RONDE & HASIL PERTANDINGAN BO3 -->
+            <div id="resultOverlay" class="overlay-box hidden">
+                <div id="overlayTitle" class="overlay-title">HASIL RONDE</div>
+                <div id="overlaySub" class="overlay-sub"></div>
+                <div id="overlayUnlock" style="color:#4ade80; font-weight:bold; margin-bottom:16px;"></div>
+                <button id="backToRoomBtn" class="hidden" style="padding:12px 24px; font-size:15px;">
+                    Kembali ke Waiting Room (Main Lagi / Ganti Skin)
+                </button>
+            </div>
+        </div>
+
         <div style="text-align:center; color:#94a3b8; font-size:13px; margin-top:8px;">
-            Kontrol: <strong>W A S D</strong> untuk bergerak &bull; Arahkan kursor & <strong>Klik Kiri Mouse / Touchpad</strong> untuk menembak (Cooldown 3 detik)
+            Kontrol: <strong>W A S D</strong> bergerak &bull; Arahkan kursor & <strong>Klik Kiri Mouse / Touchpad</strong> menembak (Cooldown 3 detik)
         </div>
     </div>
 </div>
