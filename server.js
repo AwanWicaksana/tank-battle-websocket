@@ -1,5 +1,7 @@
 const express = require('express');
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { Server } = require('socket.io');
 
 const app = express();
@@ -8,7 +10,32 @@ const io = new Server(server);
 
 app.use(express.static('public'));
 
-// Definisi 6 Map Reguler + 1 Map Final dengan layout rintangan berbeda
+// Penyimpanan lokal permanen di server EC2 (tanpa database berat)
+const PROFILES_FILE = path.join(__dirname, 'profiles.json');
+
+function loadProfiles() {
+    try {
+        if (fs.existsSync(PROFILES_FILE)) {
+            const raw = fs.readFileSync(PROFILES_FILE, 'utf8');
+            return JSON.parse(raw || '{}');
+        }
+    } catch (err) {
+        console.error('Gagal membaca profiles.json:', err.message);
+    }
+    return {};
+}
+
+function saveProfiles() {
+    try {
+        fs.writeFileSync(PROFILES_FILE, JSON.stringify(playerProfiles, null, 2), 'utf8');
+    } catch (err) {
+        console.error('Gagal menyimpan profiles.json:', err.message);
+    }
+}
+
+const playerProfiles = loadProfiles();
+
+// Definisi 6 Map Reguler + 1 Map Final Fix Server
 const MAPS_DATA = {
     'Desert Ruins': {
         bg: '#d97706', grid: '#b45309', wall: '#78350f', accent: '#fef3c7',
@@ -85,9 +112,10 @@ const REGULAR_MAPS = [
     'Canyon Bridge'
 ];
 const FINAL_MAP = 'Cyber Fortress (Final Map)';
+const ROUND_DURATION_SECONDS = 600; // 10 menit per ronde
+const EPIC_UNLOCK_SECONDS = 10800;  // 3 jam = 10.800 detik
 
 const rooms = {};
-const playerProfiles = {};
 
 function generateRoomCode() {
     let code;
@@ -106,12 +134,32 @@ function getOrCreateProfile(nickname) {
             winsAgainst: {},
             totalPlaySeconds: 0
         };
+        saveProfiles();
     }
     return playerProfiles[nickname];
 }
 
-function initMatchState(room) {
-    const roundIndex = room.currentRound || 0;
+function checkSkinUnlocks(profile) {
+    let newlyUnlocked = [];
+
+    // 1. Cek Skin Rare: Kalahkan musuh yang sama 3x dalam BO3
+    const hasThreeWinsSameEnemy = Object.values(profile.winsAgainst || {}).some((wins) => wins >= 3);
+    if (hasThreeWinsSameEnemy && !profile.unlockedSkins.includes('rare')) {
+        profile.unlockedSkins.push('rare');
+        newlyUnlocked.push('Skin Rare (Dominasi 3x BO3)');
+    }
+
+    // 2. Cek Skin Epic: Akumulasi bermain 3 jam (10.800 detik)
+    if ((profile.totalPlaySeconds || 0) >= EPIC_UNLOCK_SECONDS && !profile.unlockedSkins.includes('epic')) {
+        profile.unlockedSkins.push('epic');
+        newlyUnlocked.push('Skin Epic (Veteran 3 Jam)');
+    }
+
+    return newlyUnlocked;
+}
+
+function startRound(room) {
+    const roundIndex = room.currentRound;
     const mapName = room.roundMaps[roundIndex];
     const mapConfig = MAPS_DATA[mapName];
 
@@ -130,8 +178,111 @@ function initMatchState(room) {
         status: 'PLAYING',
         mapName,
         mapConfig,
-        bullets: []
+        bullets: [],
+        timeLeft: ROUND_DURATION_SECONDS,
+        roundEnding: false
     };
+
+    io.to(room.code).emit('gameStarted', {
+        players: room.players,
+        game: room.game,
+        currentRound: room.currentRound + 1,
+        scores: room.scores
+    });
+}
+
+function finishRound(room, winnerTeam, reasonText) {
+    if (!room.game || room.game.roundEnding) return;
+    room.game.roundEnding = true;
+    room.game.status = 'ROUND_OVER';
+
+    const playersList = Object.values(room.players);
+    const bluePlayer = playersList.find((p) => p.team === 'BLUE');
+    const redPlayer = playersList.find((p) => p.team === 'RED');
+
+    if (winnerTeam === 'BLUE' || winnerTeam === 'RED') {
+        room.scores[winnerTeam] += 1;
+    }
+
+    const roundNumber = room.currentRound + 1;
+    const isMatchOver = room.scores.BLUE >= 2 || room.scores.RED >= 2 || roundNumber >= 3;
+
+    if (isMatchOver) {
+        room.game.status = 'MATCH_OVER';
+        let championTeam = 'DRAW';
+        if (room.scores.BLUE > room.scores.RED) championTeam = 'BLUE';
+        else if (room.scores.RED > room.scores.BLUE) championTeam = 'RED';
+
+        const winnerPlayer = championTeam === 'BLUE' ? bluePlayer : (championTeam === 'RED' ? redPlayer : null);
+        const loserPlayer = championTeam === 'BLUE' ? redPlayer : (championTeam === 'RED' ? bluePlayer : null);
+
+        const unlockNotices = {};
+
+        // Update catatan kemenangan BO3 & cek skin baru
+        playersList.forEach((p) => {
+            const prof = getOrCreateProfile(p.nickname);
+            if (winnerPlayer && loserPlayer && p.nickname === winnerPlayer.nickname) {
+                prof.winsAgainst[loserPlayer.nickname] = (prof.winsAgainst[loserPlayer.nickname] || 0) + 1;
+            }
+            const unlocked = checkSkinUnlocks(prof);
+            if (unlocked.length > 0) {
+                unlockNotices[p.id] = unlocked;
+            }
+        });
+        saveProfiles();
+
+        // Reset status ready untuk rematch bila pemain ingin main lagi
+        playersList.forEach((p) => { p.ready = false; });
+        room.currentRound = 0;
+
+        io.to(room.code).emit('matchEnded', {
+            championTeam,
+            championName: winnerPlayer ? winnerPlayer.nickname : 'SERI',
+            scores: { ...room.scores },
+            reasonText,
+            unlockNotices,
+            profiles: Object.fromEntries(
+                playersList.map((p) => [p.id, getOrCreateProfile(p.nickname)])
+            )
+        });
+
+        room.scores = { BLUE: 0, RED: 0 };
+    } else {
+        io.to(room.code).emit('roundEnded', {
+            roundNumber,
+            winnerTeam,
+            winnerName: winnerTeam === 'BLUE' ? bluePlayer?.nickname : redPlayer?.nickname,
+            scores: { ...room.scores },
+            reasonText,
+            nextMap: room.roundMaps[room.currentRound + 1]
+        });
+
+        setTimeout(() => {
+            if (!rooms[room.code]) return;
+            room.currentRound += 1;
+            startRound(room);
+        }, 4000);
+    }
+}
+
+function resolveTieBreaker(room, triggerLabel) {
+    const players = Object.values(room.players);
+    if (players.length < 2) return;
+
+    const p1 = players[0];
+    const p2 = players[1];
+
+    if (p1.hp !== p2.hp) {
+        const win = p1.hp > p2.hp ? p1 : p2;
+        finishRound(room, win.team, `${triggerLabel} — Tie-Breaker HP (${win.nickname} unggul HP ${win.hp})`);
+    } else if (p1.ammo !== p2.ammo) {
+        const win = p1.ammo > p2.ammo ? p1 : p2;
+        finishRound(room, win.team, `${triggerLabel} — Tie-Breaker Amunisi (${win.nickname} sisa ${win.ammo} peluru)`);
+    } else {
+        // Jika HP dan amunisi sama persis, Tim Biru unggul tipis sebagai penentu
+        const blue = players.find((p) => p.team === 'BLUE') || p1;
+        finishRound(room, blue.team, `${triggerLabel} — Tie-Breaker Mutlak (HP & Amunisi identik)`);
+    }
 }
 
 io.on('connection', (socket) => {
@@ -143,6 +294,9 @@ io.on('connection', (socket) => {
         }
         socket.data.nickname = nickname;
         const profile = getOrCreateProfile(nickname);
+        checkSkinUnlocks(profile);
+        saveProfiles();
+
         socket.emit('loginSuccess', {
             profile,
             regularMaps: REGULAR_MAPS,
@@ -242,6 +396,7 @@ io.on('connection', (socket) => {
         const profile = getOrCreateProfile(nickname);
         if (profile.unlockedSkins.includes(skinId)) {
             profile.selectedSkin = skinId;
+            saveProfiles();
             const roomCode = socket.data.roomCode;
             if (roomCode && rooms[roomCode]?.players[socket.id]) {
                 rooms[roomCode].players[socket.id].skin = skinId;
@@ -260,23 +415,26 @@ io.on('connection', (socket) => {
 
         const list = Object.values(room.players);
         if (list.length === 2 && list.every((p) => p.ready)) {
-            initMatchState(room);
-            io.to(roomCode).emit('gameStarted', {
-                players: room.players,
-                game: room.game,
-                currentRound: room.currentRound + 1,
-                scores: room.scores
-            });
+            room.scores = { BLUE: 0, RED: 0 };
+            room.currentRound = 0;
+            startRound(room);
         }
     });
 
-    // Sinkronisasi gerak tank (WASD) & arah meriam (mouse)
+    socket.on('backToRoom', () => {
+        const roomCode = socket.data.roomCode;
+        const room = rooms[roomCode];
+        if (!room) return;
+        room.game = null;
+        io.to(roomCode).emit('roomUpdated', room);
+    });
+
     socket.on('playerMove', ({ x, y, angle, turretAngle }) => {
         const roomCode = socket.data.roomCode;
         const room = rooms[roomCode];
         if (!room || !room.game || room.game.status !== 'PLAYING') return;
         const player = room.players[socket.id];
-        if (!player) return;
+        if (!player || player.hp <= 0) return;
 
         player.x = x;
         player.y = y;
@@ -292,17 +450,16 @@ io.on('connection', (socket) => {
         });
     });
 
-    // Menembak (30 amunisi/ronde + jeda reload 3 detik)
     socket.on('playerShoot', ({ x, y, angle }) => {
         const roomCode = socket.data.roomCode;
         const room = rooms[roomCode];
         if (!room || !room.game || room.game.status !== 'PLAYING') return;
         const player = room.players[socket.id];
-        if (!player) return;
+        if (!player || player.hp <= 0) return;
 
         const now = Date.now();
         if (player.ammo <= 0) return;
-        if (now - player.lastShotAt < 3000) return; // Jeda reload 3 detik
+        if (now - player.lastShotAt < 3000) return;
 
         player.ammo -= 1;
         player.lastShotAt = now;
@@ -328,21 +485,30 @@ io.on('connection', (socket) => {
 
     socket.on('disconnect', () => {
         const roomCode = socket.data.roomCode;
-        if (roomCode && rooms[roomCode]) {
-            delete rooms[roomCode].players[socket.id];
-            if (Object.keys(rooms[roomCode].players).length === 0) {
-                delete rooms[roomCode];
-            } else {
-                io.to(roomCode).emit('roomUpdated', rooms[roomCode]);
+        const room = rooms[roomCode];
+        if (!room) return;
+
+        const leavingPlayer = room.players[socket.id];
+        delete room.players[socket.id];
+
+        const remaining = Object.values(room.players);
+        if (remaining.length === 0) {
+            delete rooms[roomCode];
+        } else {
+            if (room.game && room.game.status === 'PLAYING') {
+                // Lawan otomatis menang WO jika salah satu keluar saat bertanding
+                room.scores[remaining[0].team] = 2;
+                finishRound(room, remaining[0].team, `${leavingPlayer?.nickname || 'Lawan'} terputus dari pertandingan`);
             }
+            io.to(roomCode).emit('roomUpdated', room);
         }
     });
 });
 
-// Loop fisika peluru 60 FPS di server
+// Loop Fisika Peluru 60 FPS
 setInterval(() => {
     Object.values(rooms).forEach((room) => {
-        if (!room.game || room.game.status !== 'PLAYING') return;
+        if (!room.game || room.game.status !== 'PLAYING' || room.game.roundEnding) return;
         const obstacles = room.game.mapConfig.obstacles;
         const players = Object.values(room.players);
 
@@ -351,13 +517,11 @@ setInterval(() => {
             b.x += b.vx;
             b.y += b.vy;
 
-            // 1. Cek batas tepi arena (900x540)
             if (b.x < 0 || b.x > 900 || b.y < 0 || b.y > 540) {
                 room.game.bullets.splice(i, 1);
                 continue;
             }
 
-            // 2. Cek benturan tembok rintangan map
             const hitWall = obstacles.some(
                 (obs) => b.x >= obs.x && b.x <= obs.x + obs.w && b.y >= obs.y && b.y <= obs.y + obs.h
             );
@@ -366,7 +530,6 @@ setInterval(() => {
                 continue;
             }
 
-            // 3. Cek kena tank lawan
             const target = players.find((p) => p.id !== b.ownerId && p.hp > 0);
             if (target) {
                 const dist = Math.hypot(b.x - target.x, b.y - target.y);
@@ -378,11 +541,47 @@ setInterval(() => {
                         newHp: target.hp,
                         bulletId: b.id
                     });
+
+                    if (target.hp <= 0) {
+                        const shooter = players.find((p) => p.id === b.ownerId);
+                        if (shooter) {
+                            finishRound(room, shooter.team, `${shooter.nickname} menghancurkan tank ${target.nickname}!`);
+                        }
+                        break;
+                    }
                 }
+            }
+        }
+
+        // Cek jika kedua pemain kehabisan 30 amunisi dan tidak ada peluru tersisa di udara
+        if (!room.game.roundEnding && room.game.bullets.length === 0 && players.length === 2) {
+            if (players.every((p) => p.ammo <= 0)) {
+                resolveTieBreaker(room, 'Semua amunisi habis (0/30)');
             }
         }
     });
 }, 1000 / 60);
+
+// Loop Timer 1 Detik (Hitung Mundur 10 Menit + Akumulasi Waktu Bermain 3 Jam)
+setInterval(() => {
+    Object.values(rooms).forEach((room) => {
+        if (!room.game || room.game.status !== 'PLAYING' || room.game.roundEnding) return;
+
+        room.game.timeLeft = Math.max(0, room.game.timeLeft - 1);
+
+        // Tambah 1 detik waktu bermain untuk progres Skin Epic
+        Object.values(room.players).forEach((p) => {
+            const prof = getOrCreateProfile(p.nickname);
+            prof.totalPlaySeconds = (prof.totalPlaySeconds || 0) + 1;
+        });
+
+        io.to(room.code).emit('timerTick', { timeLeft: room.game.timeLeft });
+
+        if (room.game.timeLeft <= 0) {
+            resolveTieBreaker(room, 'Waktu 10:00 habis');
+        }
+    });
+}, 1000);
 
 const PORT = 3000;
 server.listen(PORT, '0.0.0.0', () => {
