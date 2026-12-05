@@ -49,6 +49,14 @@ function formatSeconds(sec) {
     return `${m}:${s}`;
 }
 
+// Helper interpolasi sudut agar putaran badan/meriam lawan tidak berputar balik aneh
+function lerpAngle(a, b, t) {
+    let diff = b - a;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    return a + diff * t;
+}
+
 function applyProfileToUI(profile) {
     myProfile = profile;
     displayNickname.textContent = profile.nickname;
@@ -156,6 +164,14 @@ socket.on('gameStarted', ({ players, game, currentRound, scores }) => {
     resultOverlay.classList.add('hidden');
     backToRoomBtn.classList.add('hidden');
 
+    // Inisialisasi posisi target untuk interpolasi halus
+    Object.values(players).forEach((p) => {
+        p.targetX = p.x;
+        p.targetY = p.y;
+        p.targetAngle = p.angle;
+        p.targetTurretAngle = p.turretAngle;
+    });
+
     gameState.active = true;
     gameState.players = players;
     gameState.mapName = game.mapName;
@@ -221,12 +237,14 @@ socket.on('matchEnded', ({ championTeam, championName, scores, reasonText, unloc
     resultOverlay.classList.remove('hidden');
 });
 
+// Simpan koordinat tujuan lawan agar dihaluskan oleh gameLoop
 socket.on('enemyMoved', ({ id, x, y, angle, turretAngle }) => {
-    if (gameState.players[id]) {
-        gameState.players[id].x = x;
-        gameState.players[id].y = y;
-        gameState.players[id].angle = angle;
-        gameState.players[id].turretAngle = turretAngle;
+    const enemy = gameState.players[id];
+    if (enemy) {
+        enemy.targetX = x;
+        enemy.targetY = y;
+        enemy.targetAngle = angle;
+        enemy.targetTurretAngle = turretAngle;
     }
 });
 
@@ -321,7 +339,6 @@ function updateReloadBar() {
     }
 }
 
-// Render 4 Jenis Skin Visual (Murni Kosmetik)
 function drawTank(p) {
     const isBlue = p.team === 'BLUE';
     const skin = p.skin || 'basic';
@@ -329,25 +346,21 @@ function drawTank(p) {
     ctx.save();
     ctx.translate(p.x, p.y);
 
-    // Label Nickname & HP di atas tank
     ctx.fillStyle = gameState.mapConfig.accent;
     ctx.font = 'bold 12px Segoe UI';
     ctx.textAlign = 'center';
     ctx.fillText(`${p.nickname} (${p.hp})`, 0, -29);
 
-    // Badan Tank (berputar sesuai arah gerak WASD)
     ctx.save();
     ctx.rotate(p.angle || 0);
 
     if (skin === 'none') {
-        // Tanpa Skin: Tank Klasik Retro (lebih ramping & polos)
         ctx.fillStyle = isBlue ? '#1d4ed8' : '#b91c1c';
         ctx.fillRect(-16, -13, 32, 26);
         ctx.strokeStyle = '#cbd5e1';
         ctx.lineWidth = 1.5;
         ctx.strokeRect(-16, -13, 32, 26);
     } else if (skin === 'rare') {
-        // Skin Rare: Armored Heavy dengan garis trim emas & pelat baja
         ctx.fillStyle = isBlue ? '#1e3a8a' : '#7f1d1d';
         ctx.fillRect(-19, -16, 38, 32);
         ctx.strokeStyle = '#facc15';
@@ -357,7 +370,6 @@ function drawTank(p) {
         ctx.fillRect(-10, -16, 6, 32);
         ctx.fillRect(6, -16, 6, 32);
     } else if (skin === 'epic') {
-        // Skin Epic: Cyber Plasma dengan aura neon cyan/magenta
         ctx.shadowColor = isBlue ? '#38bdf8' : '#f43f5e';
         ctx.shadowBlur = 12;
         ctx.fillStyle = '#0f172a';
@@ -368,7 +380,6 @@ function drawTank(p) {
         ctx.fillStyle = isBlue ? '#0284c7' : '#e11d48';
         ctx.fillRect(-12, -9, 24, 18);
     } else {
-        // Skin Basic: Era Modern standar
         ctx.fillStyle = isBlue ? '#2563eb' : '#dc2626';
         ctx.strokeStyle = '#0f172a';
         ctx.lineWidth = 2;
@@ -376,14 +387,12 @@ function drawTank(p) {
         ctx.strokeRect(-18, -15, 36, 30);
     }
 
-    // Roda / Trek Tank
     ctx.shadowBlur = 0;
     ctx.fillStyle = '#1e293b';
     ctx.fillRect(-20, -18, 40, 5);
     ctx.fillRect(-20, 13, 40, 5);
     ctx.restore();
 
-    // Meriam Tank (berputar mengikuti kursor)
     ctx.rotate(p.turretAngle || 0);
     if (skin === 'epic') {
         ctx.fillStyle = isBlue ? '#38bdf8' : '#fb7185';
@@ -433,7 +442,7 @@ function gameLoop() {
         me.turretAngle = Math.atan2(gameState.mouseY - me.y, gameState.mouseX - me.x);
 
         const now = Date.now();
-        if (now - gameState.lastEmitMove > 35) {
+        if (now - gameState.lastEmitMove > 25) {
             socket.emit('playerMove', {
                 x: me.x,
                 y: me.y,
@@ -443,6 +452,16 @@ function gameLoop() {
             gameState.lastEmitMove = now;
         }
     }
+
+    // Interpolasi halus untuk gerakan tank lawan di layar
+    Object.values(gameState.players).forEach((p) => {
+        if (p.id !== socket.id && p.targetX !== undefined) {
+            p.x += (p.targetX - p.x) * 0.28;
+            p.y += (p.targetY - p.y) * 0.28;
+            p.angle = lerpAngle(p.angle || 0, p.targetAngle || 0, 0.28);
+            p.turretAngle = lerpAngle(p.turretAngle || 0, p.targetTurretAngle || 0, 0.35);
+        }
+    });
 
     for (let i = gameState.bullets.length - 1; i >= 0; i--) {
         const b = gameState.bullets[i];
